@@ -38,5 +38,6 @@ library geocode_cache;
 
 export 'src/cached_geocode.dart';
 export 'src/cached_place_search.dart';
+export 'src/cached_placemark.dart';
 export 'src/geocode_cache_options.dart';
 export 'src/geocoding_service.dart';

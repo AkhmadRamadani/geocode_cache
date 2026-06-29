@@ -8,6 +8,7 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 
 import 'cached_geocode.dart';
+import 'cached_placemark.dart';
 import 'geocode_cache_options.dart';
 
 /// A geocoding service that caches reverse geocoding and place search results
@@ -86,6 +87,7 @@ class GeocodingService {
 
   Box<CachedGeocode>? _cacheBox;
   Box<CachedPlaceSearch>? _placeSearchBox;
+  Box<CachedPlacemark>? _placemarkBox;
 
   // ─── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -110,15 +112,22 @@ class GeocodingService {
       if (!Hive.isAdapterRegistered(CachedPlaceSearchAdapter().typeId)) {
         Hive.registerAdapter(CachedPlaceSearchAdapter());
       }
+      if (!Hive.isAdapterRegistered(CachedPlacemarkAdapter().typeId)) {
+        Hive.registerAdapter(CachedPlacemarkAdapter());
+      }
 
       _cacheBox = await Hive.openBox<CachedGeocode>(_options.boxName);
       _placeSearchBox = await Hive.openBox<CachedPlaceSearch>(
         '${_options.boxName}_place_search',
       );
+      _placemarkBox = await Hive.openBox<CachedPlacemark>(
+        '${_options.boxName}_placemark',
+      );
 
       log('[GeocodingService] Cache initialised '
           '(${_cacheBox!.length} geocode entries, '
-          '${_placeSearchBox!.length} place search entries).');
+          '${_placeSearchBox!.length} place search entries, '
+          '${_placemarkBox!.length} placemark entries).');
 
       // Evict stale entries on startup
       if (_options.maxAge != null) {
@@ -140,8 +149,10 @@ class GeocodingService {
   Future<void> dispose() async {
     await _cacheBox?.close();
     await _placeSearchBox?.close();
+    await _placemarkBox?.close();
     _cacheBox = null;
     _placeSearchBox = null;
+    _placemarkBox = null;
     _instance = null;
   }
 
@@ -190,6 +201,59 @@ class GeocodingService {
       return address;
     } catch (e) {
       log('[GeocodingService] Geocoding failed: $e');
+      rethrow;
+    }
+  }
+
+  // ─── Public API: Detailed Placemark ──────────────────────────────────────
+
+  /// Returns a structured [Placemark] with all available address fields for
+  /// the given [latitude] / [longitude].
+  ///
+  /// Unlike [getAddressFromCoordinates], this method returns the full
+  /// [Placemark] object with every field populated by the platform geocoding
+  /// API:
+  ///
+  /// - [Placemark.name], [Placemark.street], [Placemark.thoroughfare],
+  ///   [Placemark.subThoroughfare]
+  /// - [Placemark.locality], [Placemark.subLocality]
+  /// - [Placemark.administrativeArea], [Placemark.subAdministrativeArea]
+  /// - [Placemark.postalCode], [Placemark.country], [Placemark.isoCountryCode]
+  ///
+  /// Results are cached per coordinate cluster (within
+  /// [GeocodeCacheOptions.cacheRadiusMeters]) and respect
+  /// [GeocodeCacheOptions.maxAge].
+  ///
+  /// Returns `null` if the location could not be resolved.
+  ///
+  /// Throws [StateError] if [init] has not been called.
+  Future<Placemark?> getPlacemarkFromCoordinates(
+    double latitude,
+    double longitude,
+  ) async {
+    _assertInitialised();
+
+    // 1. Try cache
+    final cached = _findPlacemarkInCache(latitude, longitude);
+    if (cached != null) {
+      log('[GeocodingService] Placemark cache hit: ${cached.locality}');
+      return cached.toPlacemark();
+    }
+
+    // 2. Fetch from platform geocoding API
+    log('[GeocodingService] Placemark cache miss — fetching from geocoding API...');
+    try {
+      final placemarks = await placemarkFromCoordinates(latitude, longitude);
+
+      if (placemarks.isEmpty) return null;
+
+      final place = placemarks.first;
+      await _savePlacemarkToCache(latitude, longitude, place);
+      log('[GeocodingService] Placemark saved to cache: ${place.locality}');
+
+      return place;
+    } catch (e) {
+      log('[GeocodingService] Placemark geocoding failed: $e');
       rethrow;
     }
   }
@@ -265,11 +329,12 @@ class GeocodingService {
 
   // ─── Public API: Cache Management ─────────────────────────────────────────
 
-  /// Removes all entries from both geocode and place search caches.
+  /// Removes all entries from the geocode, place search, and placemark caches.
   Future<void> clearCache() async {
     _assertInitialised();
     await _cacheBox!.clear();
     await _placeSearchBox!.clear();
+    await _placemarkBox!.clear();
     log('[GeocodingService] All caches cleared.');
   }
 
@@ -315,6 +380,9 @@ class GeocodingService {
   /// Number of entries currently in the place search cache.
   int get placeSearchCacheSize => _placeSearchBox?.length ?? 0;
 
+  /// Number of entries currently in the detailed placemark cache.
+  int get placemarkCacheSize => _placemarkBox?.length ?? 0;
+
   /// Whether the service has been initialised and is ready to use.
   bool get isInitialised => _cacheBox != null && _cacheBox!.isOpen;
 
@@ -322,6 +390,12 @@ class GeocodingService {
   ///
   /// Useful for debugging or displaying cache contents.
   List<CachedGeocode> get allCachedEntries => _cacheBox?.values.toList() ?? [];
+
+  /// Read-only list of all cached detailed placemark entries.
+  ///
+  /// Useful for debugging or displaying cache contents.
+  List<CachedPlacemark> get allCachedPlacemarks =>
+      _placemarkBox?.values.toList() ?? [];
 
   // ─── Private helpers ──────────────────────────────────────────────────────
 
@@ -348,6 +422,54 @@ class GeocodingService {
       if (dist <= _options.cacheRadiusMeters) return cached;
     }
     return null;
+  }
+
+  CachedPlacemark? _findPlacemarkInCache(double latitude, double longitude) {
+    for (final cached in _placemarkBox!.values) {
+      if (cached.isExpired(_options.maxAge)) continue;
+
+      final dist = _haversineMeters(
+        latitude,
+        longitude,
+        cached.latitude,
+        cached.longitude,
+      );
+
+      if (dist <= _options.cacheRadiusMeters) return cached;
+    }
+    return null;
+  }
+
+  Future<void> _savePlacemarkToCache(
+    double latitude,
+    double longitude,
+    Placemark place,
+  ) async {
+    // Evict oldest entry if at capacity (FIFO)
+    if (_placemarkBox!.length >= _options.maxCacheSize) {
+      final oldestKey = _placemarkBox!.keys.first;
+      await _placemarkBox!.delete(oldestKey);
+      log('[GeocodingService] Evicted oldest placemark entry '
+          '(cap: ${_options.maxCacheSize})');
+    }
+
+    final entry = CachedPlacemark(
+      latitude: latitude,
+      longitude: longitude,
+      timestamp: DateTime.now(),
+      name: place.name,
+      street: place.street,
+      isoCountryCode: place.isoCountryCode,
+      country: place.country,
+      postalCode: place.postalCode,
+      administrativeArea: place.administrativeArea,
+      subAdministrativeArea: place.subAdministrativeArea,
+      locality: place.locality,
+      subLocality: place.subLocality,
+      thoroughfare: place.thoroughfare,
+      subThoroughfare: place.subThoroughfare,
+    );
+    await _placemarkBox!.add(entry);
   }
 
   Future<void> _saveToCache(
