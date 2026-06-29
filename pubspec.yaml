@@ -3,7 +3,7 @@ description: >-
   A Flutter package for caching geocoding and place search results locally
   using Hive CE storage with Haversine distance matching. Minimizes API calls
   by serving nearby coordinates from cache.
-version: 1.0.0
+version: 1.1.0
 homepage: https://github.com/akhmadramadani/geocode_cache
 repository: https://github.com/akhmadramadani/geocode_cache
 issue_tracker: https://github.com/akhmadramadani/geocode_cache/issues
